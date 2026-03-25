@@ -1,0 +1,6 @@
+name = "cf-backup-tool"
+main = "src/worker.js"
+compatibility_date = "2024-01-01"
+
+[dev]
+port = 8787
