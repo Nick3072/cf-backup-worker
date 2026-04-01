@@ -5,7 +5,34 @@ export function getHTMLContent() {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cloudflare Config Backup</title>
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script>
+    // SheetJS multi-CDN loader with fallback
+    (function() {
+      var sources = [
+        'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+        'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
+        'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'
+      ];
+      var idx = 0;
+      function tryLoad() {
+        if (idx >= sources.length) {
+          console.error('SheetJS: All CDN sources failed');
+          window._xlsxLoadFailed = true;
+          return;
+        }
+        var s = document.createElement('script');
+        s.src = sources[idx];
+        s.onload = function() { console.log('SheetJS loaded from: ' + sources[idx]); };
+        s.onerror = function() {
+          console.warn('SheetJS CDN failed: ' + sources[idx]);
+          idx++;
+          tryLoad();
+        };
+        document.head.appendChild(s);
+      }
+      tryLoad();
+    })();
+  </script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -893,15 +920,11 @@ export function getHTMLContent() {
         }
       } else {
         btnsHtml += '<button class="btn btn-primary" data-ts="' + ts + '" data-type="all-json" onclick="handleDownload(this)">Download All (JSON)</button>';
-        if (typeof XLSX !== 'undefined') {
-          btnsHtml += '<button class="btn btn-primary" style="background:#38a169;" data-ts="' + ts + '" data-type="all-xlsx" onclick="handleDownload(this)">Download All (XLSX)</button>';
-        }
+        btnsHtml += '<button class="btn btn-primary" style="background:#38a169;" data-ts="' + ts + '" data-type="all-xlsx" onclick="handleDownload(this)">Download All (XLSX)</button>';
         var aKeys = Object.keys(backupResults);
         for (var k = 0; k < aKeys.length; k++) {
           btnsHtml += '<button class="btn btn-secondary" data-zone="' + aKeys[k] + '" data-ts="' + ts + '" data-type="zone-json" onclick="handleDownload(this)">Download ' + aKeys[k] + '</button>';
-          if (typeof XLSX !== 'undefined') {
-            btnsHtml += '<button class="btn btn-secondary" style="border:1px solid #38a169;color:#68d391;" data-zone="' + aKeys[k] + '" data-ts="' + ts + '" data-type="zone-xlsx" onclick="handleDownload(this)">' + aKeys[k] + ' (XLSX)</button>';
-          }
+          btnsHtml += '<button class="btn btn-secondary" style="border:1px solid #38a169;color:#68d391;" data-zone="' + aKeys[k] + '" data-ts="' + ts + '" data-type="zone-xlsx" onclick="handleDownload(this)">' + aKeys[k] + ' (XLSX)</button>';
         }
       }
 
@@ -920,10 +943,43 @@ export function getHTMLContent() {
       } else if (dlType === 'zone-json') {
         downloadFile(zoneName + '_' + ts + '.json', JSON.stringify(backupResults[zoneName], null, 2), 'application/json');
       } else if (dlType === 'all-xlsx') {
-        convertAllToXlsx(backupResults, lastBackupType, selectedAccountName);
+        ensureXlsx(function() { convertAllToXlsx(backupResults, lastBackupType, selectedAccountName); });
       } else if (dlType === 'zone-xlsx') {
-        convertToXlsx(backupResults[zoneName], lastBackupType, zoneName);
+        ensureXlsx(function() { convertToXlsx(backupResults[zoneName], lastBackupType, zoneName); });
       }
+    }
+
+    function ensureXlsx(callback) {
+      if (typeof XLSX !== 'undefined') { callback(); return; }
+
+      // Try loading dynamically one more time
+      var cdns = [
+        'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+        'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
+        'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'
+      ];
+      var i = 0;
+      setStatus('backupStatus', 'info', '<span class="spinner"></span> Loading XLSX library...');
+
+      function tryNext() {
+        if (i >= cdns.length) {
+          setStatus('backupStatus', 'error',
+            'XLSX library load failed. All CDN sources are blocked or unreachable.<br>' +
+            '<b>Possible causes:</b> Corporate firewall, proxy, or network restriction.<br>' +
+            'Try: (1) Open browser DevTools (F12) → Console for details. ' +
+            '(2) Download JSON and convert to Excel manually.');
+          return;
+        }
+        var s = document.createElement('script');
+        s.src = cdns[i];
+        s.onload = function() {
+          hideStatus('backupStatus');
+          callback();
+        };
+        s.onerror = function() { i++; tryNext(); };
+        document.head.appendChild(s);
+      }
+      tryNext();
     }
 
     function downloadFile(filename, content, mimeType) {
@@ -938,9 +994,24 @@ export function getHTMLContent() {
 
     // ─── XLSX Export Functions ───
 
-    function shortenZoneName(name) {
-      if (name.length <= 20) return name;
-      return name.substring(0, 17) + '...';
+    function shortenZoneName(name, maxLen) {
+      maxLen = maxLen || 20;
+      if (name.length <= maxLen) return name;
+      return name.substring(0, maxLen - 3) + '...';
+    }
+
+    function safeSheetName(wb, name) {
+      // Excel sheet name limit: 31 chars, no special chars: \\ / * ? [ ]
+      var safe = name.replace(/[\\\\\\/*?\\[\\]]/g, '_').substring(0, 31);
+      // Avoid duplicate sheet names by appending a number
+      var base = safe;
+      var counter = 2;
+      while (wb.SheetNames.indexOf(safe) !== -1) {
+        var suffix = '_' + counter;
+        safe = base.substring(0, 31 - suffix.length) + suffix;
+        counter++;
+      }
+      return safe;
     }
 
     var XLSX_MAX_CELL = 32767;
@@ -972,7 +1043,7 @@ export function getHTMLContent() {
         { wch: 8 }, { wch: 30 }, { wch: 40 }, { wch: 8 },
         { wch: 8 }, { wch: 10 }, { wch: 30 }
       ];
-      XLSX.utils.book_append_sheet(wb, ws, sheetName || 'DNS Records');
+      XLSX.utils.book_append_sheet(wb, ws, safeSheetName(wb, sheetName || 'DNS Records'));
     }
 
     function addSettingsSheet(wb, settingsData, sheetName) {
@@ -999,7 +1070,7 @@ export function getHTMLContent() {
       ws['!cols'] = [
         { wch: 25 }, { wch: 40 }, { wch: 10 }, { wch: 25 }
       ];
-      XLSX.utils.book_append_sheet(wb, ws, sheetName || 'Settings');
+      XLSX.utils.book_append_sheet(wb, ws, safeSheetName(wb, sheetName || 'Settings'));
     }
 
     function addFlatSheet(wb, ruleGroup, sheetName) {
@@ -1015,7 +1086,7 @@ export function getHTMLContent() {
       });
 
       var ws = XLSX.utils.json_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, sheetName);
+      XLSX.utils.book_append_sheet(wb, ws, safeSheetName(wb, sheetName));
     }
 
     function addSecuritySheets(wb, securityData, prefix) {
@@ -1037,12 +1108,12 @@ export function getHTMLContent() {
         wsWaf['!cols'] = [
           { wch: 36 }, { wch: 30 }, { wch: 15 }, { wch: 25 }, { wch: 12 }, { wch: 50 }
         ];
-        XLSX.utils.book_append_sheet(wb, wsWaf, prefix + 'WAF Rulesets');
+        XLSX.utils.book_append_sheet(wb, wsWaf, safeSheetName(wb, prefix + 'WAF'));
       }
 
-      addFlatSheet(wb, sec.firewall_rules, prefix + 'Firewall Rules');
-      addFlatSheet(wb, sec.ip_access_rules, prefix + 'IP Access Rules');
-      addFlatSheet(wb, sec.rate_limits, prefix + 'Rate Limits');
+      addFlatSheet(wb, sec.firewall_rules, prefix + 'FW Rules');
+      addFlatSheet(wb, sec.ip_access_rules, prefix + 'IP Access');
+      addFlatSheet(wb, sec.rate_limits, prefix + 'Rate Limit');
       addFlatSheet(wb, sec.page_rules, prefix + 'Page Rules');
     }
 
@@ -1060,80 +1131,90 @@ export function getHTMLContent() {
       });
 
       var ws = XLSX.utils.json_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, sheetName || 'Spectrum Apps');
+      XLSX.utils.book_append_sheet(wb, ws, safeSheetName(wb, sheetName || 'Spectrum Apps'));
     }
 
     function convertToXlsx(backupData, type, zoneName) {
       if (typeof XLSX === 'undefined') {
-        alert('XLSX library not loaded. Please check your internet connection.');
+        alert('XLSX library not loaded. SheetJS CDN may be blocked or unavailable.\\nPlease check your network or try downloading JSON instead.');
         return;
       }
 
-      var wb = XLSX.utils.book_new();
+      try {
+        var wb = XLSX.utils.book_new();
 
-      if (type === 'full') {
-        addDnsSheet(wb, backupData);
-        addSettingsSheet(wb, backupData);
-        addSecuritySheets(wb, backupData);
-        addSpectrumSheet(wb, backupData);
-      } else if (type === 'dns') {
-        addDnsSheet(wb, backupData);
-      } else if (type === 'settings') {
-        addSettingsSheet(wb, backupData);
-      } else if (type === 'security') {
-        addSecuritySheets(wb, backupData);
-      } else if (type === 'spectrum') {
-        addSpectrumSheet(wb, backupData);
+        if (type === 'full') {
+          addDnsSheet(wb, backupData);
+          addSettingsSheet(wb, backupData);
+          addSecuritySheets(wb, backupData);
+          addSpectrumSheet(wb, backupData);
+        } else if (type === 'dns') {
+          addDnsSheet(wb, backupData);
+        } else if (type === 'settings') {
+          addSettingsSheet(wb, backupData);
+        } else if (type === 'security') {
+          addSecuritySheets(wb, backupData);
+        } else if (type === 'spectrum') {
+          addSpectrumSheet(wb, backupData);
+        }
+
+        if (wb.SheetNames.length === 0) {
+          alert('No data available to export as XLSX.');
+          return;
+        }
+
+        var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        XLSX.writeFile(wb, zoneName + '_' + type + '_' + ts + '.xlsx');
+      } catch (err) {
+        console.error('XLSX export error:', err);
+        alert('XLSX export failed: ' + err.message + '\\nTry downloading as JSON instead.');
       }
-
-      if (wb.SheetNames.length === 0) {
-        alert('No data available to export as XLSX.');
-        return;
-      }
-
-      var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      XLSX.writeFile(wb, zoneName + '_' + type + '_' + ts + '.xlsx');
     }
 
     function convertAllToXlsx(results, type, accountName) {
       if (typeof XLSX === 'undefined') {
-        alert('XLSX library not loaded. Please check your internet connection.');
+        alert('XLSX library not loaded. SheetJS CDN may be blocked or unavailable.\\nPlease check your network or try downloading JSON instead.');
         return;
       }
 
-      var wb = XLSX.utils.book_new();
-      var zoneNames = Object.keys(results);
+      try {
+        var wb = XLSX.utils.book_new();
+        var zoneNames = Object.keys(results);
 
-      for (var i = 0; i < zoneNames.length; i++) {
-        var zoneName = zoneNames[i];
-        var data = results[zoneName];
-        if (data.error) continue;
+        for (var i = 0; i < zoneNames.length; i++) {
+          var zoneName = zoneNames[i];
+          var data = results[zoneName];
+          if (data.error) continue;
 
-        var prefix = zoneNames.length > 1 ? shortenZoneName(zoneName) + '_' : '';
+          var prefix = zoneNames.length > 1 ? shortenZoneName(zoneName, 15) + '_' : '';
 
-        if (type === 'full') {
-          addDnsSheet(wb, data, prefix + 'DNS');
-          addSettingsSheet(wb, data, prefix + 'Settings');
-          addSecuritySheets(wb, data, prefix);
-          addSpectrumSheet(wb, data, prefix + 'Spectrum');
-        } else if (type === 'dns') {
-          addDnsSheet(wb, data, prefix + 'DNS');
-        } else if (type === 'settings') {
-          addSettingsSheet(wb, data, prefix + 'Settings');
-        } else if (type === 'security') {
-          addSecuritySheets(wb, data, prefix);
-        } else if (type === 'spectrum') {
-          addSpectrumSheet(wb, data, prefix + 'Spectrum');
+          if (type === 'full') {
+            addDnsSheet(wb, data, prefix + 'DNS');
+            addSettingsSheet(wb, data, prefix + 'Settings');
+            addSecuritySheets(wb, data, prefix);
+            addSpectrumSheet(wb, data, prefix + 'Spectrum');
+          } else if (type === 'dns') {
+            addDnsSheet(wb, data, prefix + 'DNS');
+          } else if (type === 'settings') {
+            addSettingsSheet(wb, data, prefix + 'Settings');
+          } else if (type === 'security') {
+            addSecuritySheets(wb, data, prefix);
+          } else if (type === 'spectrum') {
+            addSpectrumSheet(wb, data, prefix + 'Spectrum');
+          }
         }
-      }
 
-      if (wb.SheetNames.length === 0) {
-        alert('No data available to export as XLSX.');
-        return;
-      }
+        if (wb.SheetNames.length === 0) {
+          alert('No data available to export as XLSX.');
+          return;
+        }
 
-      var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      XLSX.writeFile(wb, 'cf_backup_' + accountName + '_' + ts + '.xlsx');
+        var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        XLSX.writeFile(wb, 'cf_backup_' + accountName + '_' + ts + '.xlsx');
+      } catch (err) {
+        console.error('XLSX export error:', err);
+        alert('XLSX export failed: ' + err.message + '\\nTry downloading as JSON instead.');
+      }
     }
   </script>
 </body>
