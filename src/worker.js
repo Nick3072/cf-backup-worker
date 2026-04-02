@@ -41,6 +41,22 @@ export default {
         case '/api/backup/full':
           return await handleFullBackup(request);
 
+        // Rollback endpoints
+        case '/api/rollback/dns':
+          return await handleDNSRollback(request);
+        case '/api/rollback/dns-bind':
+          return await handleDNSBindRollback(request);
+        case '/api/rollback/settings':
+          return await handleSettingsRollback(request);
+        case '/api/rollback/waf':
+          return await handleWAFRollback(request);
+        case '/api/rollback/ip-access':
+          return await handleIPAccessRollback(request);
+        case '/api/rollback/page-rules':
+          return await handlePageRulesRollback(request);
+        case '/api/rollback/spectrum':
+          return await handleSpectrumRollback(request);
+
         default:
           return new Response('Not Found', { status: 404 });
       }
@@ -339,6 +355,343 @@ async function fetchAllPages(path, token) {
   return items;
 }
 
+// ─── Rollback Handlers ───────────────────────────────
+
+async function handleDNSRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  // Extract DNS records from backup
+  let records = [];
+  if (backupData.dns && backupData.dns.records) {
+    records = backupData.dns.records;
+  } else if (backupData.records) {
+    records = backupData.records;
+  }
+
+  if (records.length === 0) {
+    return jsonResponse({ error: 'No DNS records found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  const errors = [];
+
+  for (const record of records) {
+    try {
+      const body = {
+        type: record.type,
+        name: record.name,
+        content: record.content,
+        ttl: record.ttl || 1,
+        proxied: record.proxied || false,
+      };
+      if (record.priority) body.priority = record.priority;
+      if (record.comment) body.comment = record.comment;
+
+      const res = await cfAPIWrite(`/zones/${zoneId}/dns_records`, token, 'POST', body);
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push(record.name + ' (' + record.type + '): ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push(record.name + ': ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, errors });
+}
+
+async function handleDNSBindRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  let bindData = '';
+  if (backupData.dns && backupData.dns.bind_format) {
+    bindData = backupData.dns.bind_format;
+  }
+
+  if (!bindData) {
+    return jsonResponse({ error: 'No BIND format data found in backup.' }, 400);
+  }
+
+  try {
+    const res = await fetch(`${CF_API_BASE}/zones/${zoneId}/dns_records/import`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'multipart/form-data',
+      },
+      body: bindData,
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      const timing = data.result?.timing || {};
+      return jsonResponse({
+        success_count: data.result?.recs_added || 0,
+        fail_count: 0,
+        message: 'DNS import completed. ' + (timing.process_time || '') + 'ms',
+      });
+    } else {
+      return jsonResponse({
+        error: data.errors?.[0]?.message || 'DNS BIND import failed',
+      }, 400);
+    }
+  } catch (err) {
+    return jsonResponse({ error: err.message }, 500);
+  }
+}
+
+async function handleSettingsRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  let settings = {};
+  if (backupData.settings && backupData.settings.settings) {
+    settings = backupData.settings.settings;
+  } else if (backupData.settings && typeof backupData.settings === 'object') {
+    // Check if it's the settings map directly (standalone backup)
+    if (backupData.setting_count !== undefined) {
+      settings = backupData.settings;
+    } else {
+      settings = backupData.settings;
+    }
+  }
+
+  const keys = Object.keys(settings);
+  if (keys.length === 0) {
+    return jsonResponse({ error: 'No settings found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  let skipCount = 0;
+  const errors = [];
+  const skipped = [];
+
+  for (const key of keys) {
+    const setting = settings[key];
+
+    // Skip non-editable settings
+    if (setting.editable === false) {
+      skipCount++;
+      skipped.push(key + ' (read-only)');
+      continue;
+    }
+
+    try {
+      const res = await cfAPIWrite(
+        `/zones/${zoneId}/settings/${key}`,
+        token,
+        'PATCH',
+        { value: setting.value }
+      );
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push(key + ': ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push(key + ': ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, skip_count: skipCount, errors, skipped });
+}
+
+async function handleWAFRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  const rulesets = backupData.security?.waf_rulesets?.rulesets || [];
+  if (rulesets.length === 0) {
+    return jsonResponse({ error: 'No WAF rulesets found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  const errors = [];
+
+  for (const rs of rulesets) {
+    // Only restore custom rulesets (skip managed)
+    if (rs.kind === 'managed') continue;
+
+    try {
+      const res = await cfAPIWrite(
+        `/zones/${zoneId}/rulesets/${rs.id}`,
+        token,
+        'PUT',
+        { rules: rs.rules || [] }
+      );
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push('Ruleset ' + rs.name + ': ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push('Ruleset ' + rs.name + ': ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, errors });
+}
+
+async function handleIPAccessRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  const rules = backupData.security?.ip_access_rules?.rules || [];
+  if (rules.length === 0) {
+    return jsonResponse({ error: 'No IP access rules found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  const errors = [];
+
+  for (const rule of rules) {
+    try {
+      const body = {
+        mode: rule.mode || rule.action,
+        configuration: rule.configuration,
+        notes: rule.notes || '',
+      };
+
+      const res = await cfAPIWrite(
+        `/zones/${zoneId}/firewall/access_rules/rules`,
+        token,
+        'POST',
+        body
+      );
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push((rule.configuration?.value || 'unknown') + ': ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push((rule.configuration?.value || 'unknown') + ': ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, errors });
+}
+
+async function handlePageRulesRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  const rules = backupData.security?.page_rules?.rules || [];
+  if (rules.length === 0) {
+    return jsonResponse({ error: 'No page rules found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  const errors = [];
+
+  for (const rule of rules) {
+    try {
+      const body = {
+        targets: rule.targets,
+        actions: rule.actions,
+        priority: rule.priority,
+        status: rule.status || 'active',
+      };
+
+      const res = await cfAPIWrite(`/zones/${zoneId}/pagerules`, token, 'POST', body);
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push('Page Rule: ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push('Page Rule: ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, errors });
+}
+
+async function handleSpectrumRollback(request) {
+  const { token, zoneId, backupData } = await getRollbackParams(request);
+  if (!token) return jsonResponse({ error: 'API Token이 필요합니다.' }, 401);
+  if (!zoneId) return jsonResponse({ error: 'Zone ID가 필요합니다.' }, 400);
+
+  let apps = [];
+  if (backupData.spectrum && backupData.spectrum.apps) {
+    apps = backupData.spectrum.apps;
+  } else if (backupData.spectrum_apps) {
+    apps = backupData.spectrum_apps;
+  }
+
+  if (apps.length === 0) {
+    return jsonResponse({ error: 'No Spectrum apps found in backup data.' }, 400);
+  }
+
+  let successCount = 0;
+  let failCount = 0;
+  const errors = [];
+
+  for (const app of apps) {
+    try {
+      // Remove read-only fields
+      const { id, created_on, modified_on, ...appData } = app;
+
+      const res = await cfAPIWrite(`/zones/${zoneId}/spectrum/apps`, token, 'POST', appData);
+      const data = await res.json();
+
+      if (data.success) {
+        successCount++;
+      } else {
+        failCount++;
+        errors.push((app.dns?.name || app.protocol || 'unknown') + ': ' + (data.errors?.[0]?.message || 'Unknown error'));
+      }
+    } catch (err) {
+      failCount++;
+      errors.push((app.dns?.name || 'unknown') + ': ' + err.message);
+    }
+  }
+
+  return jsonResponse({ success_count: successCount, fail_count: failCount, errors });
+}
+
+async function getRollbackParams(request) {
+  const token = getToken(request);
+  if (request.method === 'POST') {
+    const body = await request.json();
+    return { token, zoneId: body.zoneId, backupData: body.backupData || {} };
+  }
+  return { token, zoneId: null, backupData: {} };
+}
+
 // ─── Utilities ────────────────────────────────────────
 
 function cfAPI(path, token) {
@@ -353,6 +706,17 @@ function cfAPI(path, token) {
 async function cfFetch(path, token) {
   const res = await cfAPI(path, token);
   return res.json();
+}
+
+function cfAPIWrite(path, token, method, body) {
+  return fetch(`${CF_API_BASE}${path}`, {
+    method: method || 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
 }
 
 function getToken(request) {
@@ -388,7 +752,7 @@ function jsonResponse(data, status = 200) {
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   };
 }
